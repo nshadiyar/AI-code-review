@@ -224,12 +224,12 @@ MR_REVIEW_PROMPT = """Вы — senior code reviewer с многолетним о
 Будьте конструктивными в критике и всегда предлагайте конкретные решения для найденных проблем. Приводите примеры кода для иллюстрации предложений."""
 
 
-def _load_md_files() -> str:
+def _load_md_files(mode: str) -> str:
     """Load additional MD files from prompts directory."""
     prompts_dir = Path(__file__).parent
     additional_content = []
-    
-    # Load custom rules that apply to all modes
+
+    # Custom rules apply to all modes
     custom_rules_file = prompts_dir / "custom_rules.md"
     if custom_rules_file.exists():
         try:
@@ -237,19 +237,19 @@ def _load_md_files() -> str:
             additional_content.append("## Дополнительные правила проекта")
             additional_content.append(content)
         except Exception as e:
-            # Log error but don't fail - just skip this file
             print(f"Warning: Could not load {custom_rules_file}: {e}")
-    
-    # Load architecture-specific rules
-    arch_rules_file = prompts_dir / "architecture-review-prompt.md"
-    if arch_rules_file.exists():
-        try:
-            content = arch_rules_file.read_text(encoding='utf-8')
-            additional_content.append("## Детальные инструкции по архитектурному анализу")
-            additional_content.append(content)
-        except Exception as e:
-            print(f"Warning: Could not load {arch_rules_file}: {e}")
-    
+
+    # Long architecture checklist — only for architecture mode (not MR review)
+    if mode == "architecture":
+        arch_rules_file = prompts_dir / "architecture-review-prompt.md"
+        if arch_rules_file.exists():
+            try:
+                content = arch_rules_file.read_text(encoding='utf-8')
+                additional_content.append("## Детальные инструкции по архитектурному анализу")
+                additional_content.append(content)
+            except Exception as e:
+                print(f"Warning: Could not load {arch_rules_file}: {e}")
+
     return "\n\n".join(additional_content) if additional_content else ""
 
 
@@ -266,8 +266,7 @@ def get_system_prompt(mode: str, version: str = "v1") -> str:
     else:
         raise ValueError(f"Unsupported analysis mode: {mode}")
     
-    # Load additional MD content
-    additional_content = _load_md_files()
+    additional_content = _load_md_files(mode)
     
     # Combine base prompt with additional content
     if additional_content:

@@ -240,7 +240,7 @@ class GitService:
             logger.error(f"Failed to get key files content for {local_path}: {e}")
             raise
 
-    async def get_mr_diff(self, local_path: str, branch: str, base_branch: str = "main") -> str:
+    async def get_mr_diff(self, local_path: str, branch: str, base_branch: str = "develop") -> str:
         """
         Get git diff between branch and base_branch.
         Limit output to 60,000 characters.

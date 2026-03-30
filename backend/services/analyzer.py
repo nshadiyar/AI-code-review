@@ -143,8 +143,8 @@ class Analyzer:
         if not analysis_run.mr_iid:
             raise ValueError("MR IID is required for mr_review mode")
         
-        # For MR review, we need the diff between the feature branch and main
-        base_branch = "main"  # Could be configurable in the future
+        # MR review: diff feature branch against develop (not main)
+        base_branch = "develop"
         
         diff_content = await self.git_service.get_mr_diff(
             local_path=analysis_run.local_path,
