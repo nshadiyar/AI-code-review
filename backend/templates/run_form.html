@@ -1,0 +1,200 @@
+{% extends "base.html" %}
+
+{% block title %}Новый анализ - AI Code Reviewer{% endblock %}
+
+{% block content %}
+<div class="mb-6">
+    <h1 class="text-3xl font-bold text-gray-900">Новый анализ</h1>
+    <p class="mt-2 text-gray-600">Создайте новый анализ архитектуры или code review</p>
+</div>
+
+{% if error %}
+<div class="mb-6 bg-red-50 border border-red-200 rounded-md p-4">
+    <div class="flex">
+        <div class="flex-shrink-0">
+            <svg class="h-5 w-5 text-red-400" viewBox="0 0 20 20" fill="currentColor">
+                <path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zM8.707 7.293a1 1 0 00-1.414 1.414L8.586 10l-1.293 1.293a1 1 0 101.414 1.414L10 11.414l1.293 1.293a1 1 0 001.414-1.414L11.414 10l1.293-1.293a1 1 0 00-1.414-1.414L10 8.586 8.707 7.293z" clip-rule="evenodd" />
+            </svg>
+        </div>
+        <div class="ml-3">
+            <h3 class="text-sm font-medium text-red-800">Ошибка</h3>
+            <div class="mt-2 text-sm text-red-700">{{ error }}</div>
+        </div>
+    </div>
+</div>
+{% endif %}
+
+<div class="bg-white shadow sm:rounded-lg">
+    <form method="post" action="/runs" class="space-y-6 p-6">
+        <!-- Repository Info -->
+        <div class="grid grid-cols-1 gap-6 sm:grid-cols-2">
+            <div>
+                <label for="repo_name" class="block text-sm font-medium text-gray-700">
+                    Репозиторий *
+                </label>
+                <div class="mt-1">
+                    <input type="text" name="repo_name" id="repo_name" required
+                           value="{{ form_data.repo_name if form_data else '' }}"
+                           placeholder="group/project"
+                           class="shadow-sm focus:ring-blue-500 focus:border-blue-500 block w-full sm:text-sm border-gray-300 rounded-md">
+                </div>
+                <p class="mt-2 text-sm text-gray-500">Название репозитория в формате group/project</p>
+            </div>
+
+            <div>
+                <label for="local_path" class="block text-sm font-medium text-gray-700">
+                    Локальный путь *
+                </label>
+                <div class="mt-1">
+                    <input type="text" name="local_path" id="local_path" required
+                           value="{{ form_data.local_path if form_data else '' }}"
+                           placeholder="/repos/myproject"
+                           class="shadow-sm focus:ring-blue-500 focus:border-blue-500 block w-full sm:text-sm border-gray-300 rounded-md">
+                </div>
+                <p class="mt-2 text-sm text-gray-500">Путь для клонирования репозитория</p>
+            </div>
+        </div>
+
+        <div class="grid grid-cols-1 gap-6 sm:grid-cols-2">
+            <div>
+                <label for="branch" class="block text-sm font-medium text-gray-700">
+                    Ветка
+                </label>
+                <div class="mt-1">
+                    <input type="text" name="branch" id="branch"
+                           value="{{ form_data.branch if form_data else 'main' }}"
+                           class="shadow-sm focus:ring-blue-500 focus:border-blue-500 block w-full sm:text-sm border-gray-300 rounded-md">
+                </div>
+            </div>
+
+            <div>
+                <label for="mode" class="block text-sm font-medium text-gray-700">
+                    Тип анализа *
+                </label>
+                <div class="mt-1">
+                    <select name="mode" id="mode" required onchange="toggleMRFields()"
+                            class="shadow-sm focus:ring-blue-500 focus:border-blue-500 block w-full sm:text-sm border-gray-300 rounded-md">
+                        <option value="architecture" {{ 'selected' if form_data and form_data.mode == 'architecture' else '' }}>
+                            🏗️ Архитектурный анализ
+                        </option>
+                        <option value="mr_review" {{ 'selected' if form_data and form_data.mode == 'mr_review' else '' }}>
+                            🔍 Code Review MR
+                        </option>
+                    </select>
+                </div>
+            </div>
+        </div>
+
+        <!-- MR specific fields -->
+        <div id="mr-fields" class="grid grid-cols-1 gap-6 sm:grid-cols-2" style="display: none;">
+            <div>
+                <label for="project_id" class="block text-sm font-medium text-gray-700">
+                    Project ID
+                </label>
+                <div class="mt-1">
+                    <input type="text" name="project_id" id="project_id"
+                           value="{{ form_data.project_id if form_data else '' }}"
+                           placeholder="123"
+                           class="shadow-sm focus:ring-blue-500 focus:border-blue-500 block w-full sm:text-sm border-gray-300 rounded-md">
+                </div>
+                <p class="mt-2 text-sm text-gray-500">ID проекта в GitLab (опционально)</p>
+            </div>
+
+            <div>
+                <label for="mr_iid" class="block text-sm font-medium text-gray-700">
+                    MR IID *
+                </label>
+                <div class="mt-1">
+                    <input type="text" name="mr_iid" id="mr_iid"
+                           value="{{ form_data.mr_iid if form_data else '' }}"
+                           placeholder="42"
+                           class="shadow-sm focus:ring-blue-500 focus:border-blue-500 block w-full sm:text-sm border-gray-300 rounded-md">
+                </div>
+                <p class="mt-2 text-sm text-gray-500">Номер Merge Request</p>
+            </div>
+        </div>
+
+        <!-- Analysis Settings -->
+        <div class="border-t border-gray-200 pt-6">
+            <h3 class="text-lg font-medium text-gray-900 mb-4">Настройки анализа</h3>
+            
+            <div class="grid grid-cols-1 gap-6 sm:grid-cols-3">
+                <div>
+                    <label for="model" class="block text-sm font-medium text-gray-700">
+                        Модель Claude
+                    </label>
+                    <div class="mt-1">
+                        <select name="model" id="model"
+                                class="shadow-sm focus:ring-blue-500 focus:border-blue-500 block w-full sm:text-sm border-gray-300 rounded-md">
+                            <option value="claude-sonnet-4-5" {{ 'selected' if form_data and form_data.model == 'claude-sonnet-4-5' else '' }}>
+                                Claude Sonnet 4.5
+                            </option>
+                            <option value="claude-opus-4-5" {{ 'selected' if form_data and form_data.model == 'claude-opus-4-5' else '' }}>
+                                Claude Opus 4.5
+                            </option>
+                        </select>
+                    </div>
+                </div>
+
+                <div>
+                    <label for="prompt_version" class="block text-sm font-medium text-gray-700">
+                        Версия промпта
+                    </label>
+                    <div class="mt-1">
+                        <select name="prompt_version" id="prompt_version"
+                                class="shadow-sm focus:ring-blue-500 focus:border-blue-500 block w-full sm:text-sm border-gray-300 rounded-md">
+                            <option value="v1" {{ 'selected' if form_data and form_data.prompt_version == 'v1' else '' }}>v1</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div>
+                    <label for="assignee" class="block text-sm font-medium text-gray-700">
+                        Ответственный
+                    </label>
+                    <div class="mt-1">
+                        <input type="text" name="assignee" id="assignee"
+                               value="{{ form_data.assignee if form_data else '' }}"
+                               placeholder="username"
+                               class="shadow-sm focus:ring-blue-500 focus:border-blue-500 block w-full sm:text-sm border-gray-300 rounded-md">
+                    </div>
+                    <p class="mt-2 text-sm text-gray-500">Опционально</p>
+                </div>
+            </div>
+        </div>
+
+        <!-- Submit -->
+        <div class="flex justify-end space-x-3 pt-6 border-t border-gray-200">
+            <a href="/" class="bg-white py-2 px-4 border border-gray-300 rounded-md shadow-sm text-sm font-medium text-gray-700 hover:bg-gray-50">
+                Отмена
+            </a>
+            <button type="submit" class="inline-flex justify-center py-2 px-4 border border-transparent shadow-sm text-sm font-medium rounded-md text-white bg-blue-600 hover:bg-blue-700">
+                Запустить анализ
+            </button>
+        </div>
+    </form>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+function toggleMRFields() {
+    const mode = document.getElementById('mode').value;
+    const mrFields = document.getElementById('mr-fields');
+    const mrIidInput = document.getElementById('mr_iid');
+    
+    if (mode === 'mr_review') {
+        mrFields.style.display = 'block';
+        mrIidInput.required = true;
+    } else {
+        mrFields.style.display = 'none';
+        mrIidInput.required = false;
+    }
+}
+
+// Initialize on page load
+document.addEventListener('DOMContentLoaded', function() {
+    toggleMRFields();
+});
+</script>
+{% endblock %}
