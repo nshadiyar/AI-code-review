@@ -123,6 +123,13 @@
                 <dt class="text-sm font-medium text-gray-500">Локальный путь</dt>
                 <dd class="mt-1 text-sm text-gray-900 font-mono">{{ run.local_path }}</dd>
             </div>
+
+            {% if markdown_report_path %}
+            <div>
+                <dt class="text-sm font-medium text-gray-500">Markdown report</dt>
+                <dd class="mt-1 text-sm text-gray-900 font-mono break-all">{{ markdown_report_path }}</dd>
+            </div>
+            {% endif %}
         </div>
     </div>
 </div>

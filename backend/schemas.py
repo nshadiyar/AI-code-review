@@ -7,7 +7,7 @@ from models import AnalysisMode, RunStatus
 class AnalysisRunCreate(BaseModel):
     mode: AnalysisMode
     repo_name: str
-    local_path: str
+    local_path: Optional[str] = None
     branch: str = "main"
     project_id: Optional[str] = None
     mr_iid: Optional[str] = None

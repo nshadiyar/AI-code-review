@@ -1,4 +1,5 @@
 import logging
+from pathlib import Path
 from typing import List
 from fastapi import APIRouter, Depends, Form, Request, BackgroundTasks
 from fastapi.responses import HTMLResponse, RedirectResponse
@@ -14,6 +15,12 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 templates = Jinja2Templates(directory="templates")
 analyzer = Analyzer()
+
+
+def _get_markdown_report_path(run: AnalysisRun) -> str | None:
+    if run.mode != AnalysisMode.architecture:
+        return None
+    return str(Path(run.local_path) / ".ai-code-review" / f"architecture-report-run-{run.id}.md")
 
 
 @router.get("/", response_class=HTMLResponse)
@@ -51,7 +58,7 @@ async def run_form(request: Request):
 async def create_run(
     background_tasks: BackgroundTasks,
     repo_name: str = Form(...),
-    local_path: str = Form(...),
+    local_path: str = Form(default=""),
     branch: str = Form(default="main"),
     mode: AnalysisMode = Form(...),
     project_id: str = Form(default=None),
@@ -97,7 +104,7 @@ async def create_run(
         analysis_run = AnalysisRun(
             mode=mode,
             repo_name=repo_name,
-            local_path=local_path,
+            local_path=local_path.strip(),
             branch=branch,
             project_id=project_id,
             mr_iid=mr_iid,
@@ -160,7 +167,11 @@ async def run_report(request: Request, run_id: int, db: AsyncSession = Depends(g
         
         return templates.TemplateResponse(
             "report.html",
-            {"request": request, "run": run}
+            {
+                "request": request,
+                "run": run,
+                "markdown_report_path": _get_markdown_report_path(run),
+            }
         )
         
     except Exception as e:

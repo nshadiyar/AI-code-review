@@ -64,7 +64,7 @@ async def create_run(
         analysis_run = AnalysisRun(
             mode=run_data.mode,
             repo_name=run_data.repo_name,
-            local_path=run_data.local_path,
+            local_path=(run_data.local_path or "").strip(),
             branch=run_data.branch,
             project_id=run_data.project_id,
             mr_iid=run_data.mr_iid,

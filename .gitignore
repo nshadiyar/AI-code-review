@@ -54,3 +54,5 @@ Thumbs.db
 
 # Repos data
 repos/
+analysis_repos/
+analysis_runtime/

@@ -1,6 +1,8 @@
 import asyncio
 import logging
 import os
+import re
+import subprocess
 from pathlib import Path
 from typing import List
 from config import settings
@@ -12,33 +14,68 @@ class GitService:
     def __init__(self):
         self.gitlab_url = settings.gitlab_url
         self.gitlab_token = settings.gitlab_token
-        self.repos_base_path = Path(settings.repos_base_path)
+        self.repos_base_path = settings.resolved_repos_base_path
+
+    def _sanitize_segment(self, value: str) -> str:
+        sanitized = re.sub(r"[^A-Za-z0-9._-]+", "-", value.strip())
+        sanitized = sanitized.strip(".-")
+        return sanitized or "default"
+
+    def build_managed_repo_path(
+        self,
+        repo_name: str,
+        branch: str,
+        mode: str,
+        run_id: int | None = None,
+    ) -> str:
+        repo_parts = [
+            self._sanitize_segment(part)
+            for part in repo_name.replace("\\", "/").split("/")
+            if part.strip()
+        ]
+        if not repo_parts:
+            repo_parts = ["repository"]
+
+        branch_part = self._sanitize_segment(branch or "main")
+        base_path = self.repos_base_path / mode / Path(*repo_parts) / branch_part
+
+        if run_id is not None:
+            base_path = base_path / f"run-{run_id}"
+
+        return str(base_path.resolve())
+
+    def _run_git_command_sync(self, command: List[str], cwd: str = None) -> str:
+        # Set up environment with GitLab token
+        env = os.environ.copy()
+        env["GIT_ASKPASS"] = "echo"
+        env["GIT_USERNAME"] = "oauth2"
+        env["GIT_PASSWORD"] = self.gitlab_token
+
+        completed = subprocess.run(
+            command,
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            check=False,
+        )
+
+        if completed.returncode != 0:
+            error_msg = (
+                f"Git command failed: {' '.join(command)}\n"
+                f"Error: {(completed.stderr or completed.stdout).strip()}"
+            )
+            logger.error(error_msg)
+            raise RuntimeError(error_msg)
+
+        return completed.stdout
 
     async def _run_git_command(self, command: List[str], cwd: str = None) -> str:
         """Run git command and return output."""
         try:
-            # Set up environment with GitLab token
-            env = os.environ.copy()
-            env["GIT_ASKPASS"] = "echo"
-            env["GIT_USERNAME"] = "oauth2"
-            env["GIT_PASSWORD"] = self.gitlab_token
-            
-            process = await asyncio.create_subprocess_exec(
-                *command,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=cwd,
-                env=env
-            )
-            
-            stdout, stderr = await process.communicate()
-            
-            if process.returncode != 0:
-                error_msg = f"Git command failed: {' '.join(command)}\nError: {stderr.decode()}"
-                logger.error(error_msg)
-                raise RuntimeError(error_msg)
-            
-            return stdout.decode()
+            return await asyncio.to_thread(self._run_git_command_sync, command, cwd)
         except Exception as e:
             logger.error(f"Failed to run git command {command}: {e}")
             raise

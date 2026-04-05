@@ -1,5 +1,11 @@
+import asyncio
 import logging
+import os
+import subprocess
+from pathlib import Path
+
 import anthropic
+
 from config import settings
 from prompts.v1 import get_system_prompt
 
@@ -8,7 +14,187 @@ logger = logging.getLogger(__name__)
 
 class ClaudeService:
     def __init__(self):
-        self.client = anthropic.AsyncAnthropic(api_key=settings.anthropic_api_key)
+        self.client = (
+            anthropic.AsyncAnthropic(api_key=settings.anthropic_api_key)
+            if settings.anthropic_api_key
+            else None
+        )
+
+    def get_architecture_report_path(self, local_path: str, run_id: int) -> Path:
+        return Path(local_path) / ".ai-code-review" / f"architecture-report-run-{run_id}.md"
+
+    def _build_architecture_prompt(
+        self,
+        repo_name: str,
+        branch: str,
+        prompt_version: str,
+    ) -> str:
+        return "\n\n".join(
+            [
+                get_system_prompt("architecture", prompt_version),
+                (
+                    "Repository under analysis will be available as a full local checkout. "
+                    "Traverse the codebase yourself and inspect the files you need."
+                ),
+                f"Repository: {repo_name}",
+                f"Branch: {branch}",
+                (
+                    "Important constraints:\n"
+                    "- Do not modify files.\n"
+                    "- Do not create commits.\n"
+                    "- Analyze the actual repository contents, not a truncated pasted context.\n"
+                    "- Save the final answer as Markdown only."
+                ),
+            ]
+        )
+
+    def _build_architecture_runner_command(
+        self,
+        repo_name: str,
+        branch: str,
+        repo_dir: str,
+        prompt_file: Path,
+        output_file: Path,
+        model: str,
+    ) -> list[str]:
+        if os.name == "nt":
+            script_path = settings.scripts_dir / "run_architecture_analysis.ps1"
+            return [
+                "powershell.exe",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(script_path),
+                "-GitLabUrl",
+                settings.gitlab_url,
+                "-GitLabToken",
+                settings.gitlab_token,
+                "-RepoName",
+                repo_name,
+                "-Branch",
+                branch,
+                "-RepoDir",
+                repo_dir,
+                "-PromptFile",
+                str(prompt_file),
+                "-OutputFile",
+                str(output_file),
+                "-ClaudeCommand",
+                settings.claude_cli_command,
+                "-ClaudeModel",
+                model,
+                "-ClaudeExtraArgs",
+                settings.claude_cli_extra_args,
+            ]
+
+        script_path = settings.scripts_dir / "run_architecture_analysis.sh"
+        return [
+            "bash",
+            str(script_path),
+            "--gitlab-url",
+            settings.gitlab_url,
+            "--gitlab-token",
+            settings.gitlab_token,
+            "--repo-name",
+            repo_name,
+            "--branch",
+            branch,
+            "--repo-dir",
+            repo_dir,
+            "--prompt-file",
+            str(prompt_file),
+            "--output-file",
+            str(output_file),
+            "--claude-command",
+            settings.claude_cli_command,
+            "--claude-model",
+            model,
+            "--claude-extra-args",
+            settings.claude_cli_extra_args,
+        ]
+
+    def _run_architecture_runner_sync(self, command: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            check=False,
+        )
+
+    async def analyze_repository_architecture(
+        self,
+        run_id: int,
+        local_path: str,
+        repo_name: str,
+        branch: str,
+        model: str = "claude-sonnet-4-5",
+        prompt_version: str = "v1",
+    ) -> str:
+        runtime_dir = settings.resolved_analysis_runtime_path / "architecture" / f"run-{run_id}"
+        runtime_dir.mkdir(parents=True, exist_ok=True)
+
+        prompt_file = runtime_dir / "prompt.md"
+        output_file = self.get_architecture_report_path(local_path, run_id)
+
+        prompt_file.write_text(
+            self._build_architecture_prompt(
+                repo_name=repo_name,
+                branch=branch,
+                prompt_version=prompt_version,
+            ),
+            encoding="utf-8",
+        )
+
+        command = self._build_architecture_runner_command(
+            repo_name=repo_name,
+            branch=branch,
+            repo_dir=local_path,
+            prompt_file=prompt_file,
+            output_file=output_file,
+            model=model,
+        )
+
+        logger.info(
+            "Starting architecture runner for %s on branch %s via %s",
+            repo_name,
+            branch,
+            command[0],
+        )
+
+        try:
+            completed = await asyncio.wait_for(
+                asyncio.to_thread(self._run_architecture_runner_sync, command),
+                timeout=settings.claude_cli_timeout_seconds,
+            )
+        except asyncio.TimeoutError as exc:
+            raise RuntimeError(
+                f"Architecture runner timed out after {settings.claude_cli_timeout_seconds} seconds"
+            ) from exc
+
+        stdout_text = (completed.stdout or "").strip()
+        stderr_text = (completed.stderr or "").strip()
+
+        if completed.returncode != 0:
+            details = stderr_text or stdout_text or "Unknown architecture runner failure"
+            raise RuntimeError(details)
+
+        if not output_file.exists():
+            raise RuntimeError(
+                f"Architecture runner finished without producing report file: {output_file}"
+            )
+
+        report = output_file.read_text(encoding="utf-8", errors="ignore").strip()
+        if not report:
+            raise RuntimeError(f"Architecture report file is empty: {output_file}")
+
+        logger.info(
+            "Architecture report saved to %s%s",
+            output_file,
+            f" (runner output: {stdout_text})" if stdout_text else "",
+        )
+        return report
 
     async def analyze(
         self,
@@ -19,29 +205,34 @@ class ClaudeService:
     ) -> str:
         """
         Analyze the given context using Claude API.
-        
+
         Args:
             mode: Analysis mode ('architecture' or 'mr_review')
             context: The context to analyze (file tree, code, diff, etc.)
             model: Claude model to use
             prompt_version: Version of the system prompt
-            
+
         Returns:
             Claude's analysis response
         """
         try:
-            # Ensure context doesn't exceed reasonable limits
+            if not self.client:
+                raise RuntimeError(
+                    "Anthropic API key is not configured for API-based analysis"
+                )
+
             max_context_size = 100_000
             if len(context) > max_context_size:
-                context = context[:max_context_size] + "\n\n[CONTEXT TRUNCATED - REACHED SIZE LIMIT]"
-                logger.warning(f"Context truncated to {max_context_size} characters")
-            
-            # Get system prompt for the mode
+                context = (
+                    context[:max_context_size]
+                    + "\n\n[CONTEXT TRUNCATED - REACHED SIZE LIMIT]"
+                )
+                logger.warning("Context truncated to %s characters", max_context_size)
+
             system_prompt = get_system_prompt(mode, prompt_version)
-            
-            logger.info(f"Starting Claude analysis with model {model}, mode {mode}")
-            
-            # Create message
+
+            logger.info("Starting Claude API analysis with model %s, mode %s", model, mode)
+
             message = await self.client.messages.create(
                 model=model,
                 max_tokens=8192,
@@ -49,21 +240,23 @@ class ClaudeService:
                 messages=[
                     {
                         "role": "user",
-                        "content": context
+                        "content": context,
                     }
                 ],
             )
-            
-            # Extract text response
+
             response_text = ""
             for content_block in message.content:
                 if content_block.type == "text":
                     response_text += content_block.text
-            
-            logger.info(f"Claude analysis completed, response length: {len(response_text)} characters")
-            
+
+            logger.info(
+                "Claude API analysis completed, response length: %s characters",
+                len(response_text),
+            )
+
             return response_text
-            
+
         except Exception as e:
-            logger.error(f"Failed to analyze with Claude: {e}")
+            logger.error("Failed to analyze with Claude API: %s", e)
             raise RuntimeError(f"Claude API error: {str(e)}")

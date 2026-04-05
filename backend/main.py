@@ -1,7 +1,6 @@
 import logging
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
-from fastapi.templating import Jinja2Templates
 from database import engine
 from models import Base
 from routers import runs, api

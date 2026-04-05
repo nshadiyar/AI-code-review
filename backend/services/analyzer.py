@@ -21,8 +21,8 @@ class Analyzer:
         1. Load AnalysisRun from DB
         2. Set status to running
         3. Prepare repository
-        4. Collect context based on mode
-        5. Run Claude analysis
+        4. Resolve repository workspace
+        5. Run analysis
         6. Save results
         """
         analysis_run = None
@@ -39,25 +39,38 @@ class Analyzer:
             
             # Update status to running
             analysis_run.status = RunStatus.running
+            resolved_local_path = self._resolve_local_path(analysis_run)
+            if analysis_run.local_path != resolved_local_path:
+                analysis_run.local_path = resolved_local_path
             await db.commit()
             
-            # Ensure repository is ready
-            await self.git_service.ensure_repo(
-                local_path=analysis_run.local_path,
-                repo_name=analysis_run.repo_name,
-                branch=analysis_run.branch
-            )
-            
-            # Collect context based on analysis mode
-            context = await self._collect_context(analysis_run)
-            
-            # Run Claude analysis
-            llm_response = await self.claude_service.analyze(
-                mode=analysis_run.mode.value,
-                context=context,
-                model=analysis_run.model,
-                prompt_version=analysis_run.prompt_version
-            )
+            if analysis_run.mode.value == "architecture":
+                llm_response = await self.claude_service.analyze_repository_architecture(
+                    run_id=analysis_run.id,
+                    local_path=analysis_run.local_path,
+                    repo_name=analysis_run.repo_name,
+                    branch=analysis_run.branch,
+                    model=analysis_run.model,
+                    prompt_version=analysis_run.prompt_version,
+                )
+            else:
+                # MR review still relies on the API flow and local git checkout.
+                await self.git_service.ensure_repo(
+                    local_path=analysis_run.local_path,
+                    repo_name=analysis_run.repo_name,
+                    branch=analysis_run.branch
+                )
+
+                # Collect context based on analysis mode
+                context = await self._collect_context(analysis_run)
+                
+                # Run Claude analysis
+                llm_response = await self.claude_service.analyze(
+                    mode=analysis_run.mode.value,
+                    context=context,
+                    model=analysis_run.model,
+                    prompt_version=analysis_run.prompt_version
+                )
             
             # Save successful results
             analysis_run.llm_response = llm_response
@@ -84,8 +97,27 @@ class Analyzer:
                 except Exception as commit_error:
                     logger.error(f"Failed to save error state for run {run_id}: {commit_error}")
             
-            # Re-raise the exception to be handled by the caller
-            raise
+            # Background tasks should persist failure state without bubbling the exception
+            return
+
+    def _resolve_local_path(self, analysis_run: AnalysisRun) -> str:
+        manual_local_path = (analysis_run.local_path or "").strip()
+
+        if analysis_run.mode.value == "architecture":
+            return self.git_service.build_managed_repo_path(
+                repo_name=analysis_run.repo_name,
+                branch=analysis_run.branch,
+                mode="architecture",
+            )
+
+        if manual_local_path:
+            return manual_local_path
+
+        return self.git_service.build_managed_repo_path(
+            repo_name=analysis_run.repo_name,
+            branch=analysis_run.branch,
+            mode="mr-review",
+        )
 
     async def _collect_context(self, analysis_run: AnalysisRun) -> str:
         """
