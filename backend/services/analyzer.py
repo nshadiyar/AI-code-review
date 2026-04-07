@@ -26,6 +26,7 @@ class Analyzer:
         6. Save results
         """
         analysis_run = None
+        mr_branch_info = None
         
         try:
             # Load analysis run from database
@@ -36,6 +37,17 @@ class Analyzer:
                 raise RuntimeError(f"Analysis run with ID {run_id} not found")
             
             logger.info(f"Starting analysis run {run_id}: {analysis_run.mode} for {analysis_run.repo_name}")
+
+            if analysis_run.mode.value == "mr_review":
+                if not analysis_run.mr_iid:
+                    raise ValueError("MR IID is required for mr_review mode")
+
+                mr_branch_info = await self.git_service.get_merge_request_branches(
+                    repo_name=analysis_run.repo_name,
+                    mr_iid=analysis_run.mr_iid,
+                    project_id=analysis_run.project_id,
+                )
+                analysis_run.branch = mr_branch_info.source_branch
             
             # Update status to running
             analysis_run.status = RunStatus.running
@@ -62,7 +74,10 @@ class Analyzer:
                 )
 
                 # Collect context based on analysis mode
-                context = await self._collect_context(analysis_run)
+                context = await self._collect_context(
+                    analysis_run,
+                    mr_branch_info=mr_branch_info,
+                )
                 
                 # Run Claude analysis
                 llm_response = await self.claude_service.analyze(
@@ -119,7 +134,7 @@ class Analyzer:
             mode="mr-review",
         )
 
-    async def _collect_context(self, analysis_run: AnalysisRun) -> str:
+    async def _collect_context(self, analysis_run: AnalysisRun, mr_branch_info=None) -> str:
         """
         Collect context for analysis based on the mode.
         
@@ -132,7 +147,10 @@ class Analyzer:
         if analysis_run.mode.value == "architecture":
             return await self._collect_architecture_context(analysis_run)
         elif analysis_run.mode.value == "mr_review":
-            return await self._collect_mr_review_context(analysis_run)
+            return await self._collect_mr_review_context(
+                analysis_run,
+                mr_branch_info=mr_branch_info,
+            )
         else:
             raise ValueError(f"Unsupported analysis mode: {analysis_run.mode}")
 
@@ -168,19 +186,26 @@ class Analyzer:
         
         return "\n".join(context_parts)
 
-    async def _collect_mr_review_context(self, analysis_run: AnalysisRun) -> str:
+    async def _collect_mr_review_context(self, analysis_run: AnalysisRun, mr_branch_info=None) -> str:
         """Collect context for MR review analysis."""
         logger.info(f"Collecting MR review context for {analysis_run.repo_name}")
         
         if not analysis_run.mr_iid:
             raise ValueError("MR IID is required for mr_review mode")
         
-        # MR review: diff feature branch against develop (not main)
-        base_branch = "develop"
+        if mr_branch_info is None:
+            mr_branch_info = await self.git_service.get_merge_request_branches(
+                repo_name=analysis_run.repo_name,
+                mr_iid=analysis_run.mr_iid,
+                project_id=analysis_run.project_id,
+            )
+
+        base_branch = mr_branch_info.target_branch
+        source_branch = mr_branch_info.source_branch
         
         diff_content = await self.git_service.get_mr_diff(
             local_path=analysis_run.local_path,
-            branch=analysis_run.branch,
+            branch=source_branch,
             base_branch=base_branch
         )
         

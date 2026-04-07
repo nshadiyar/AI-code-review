@@ -3,11 +3,22 @@ import logging
 import os
 import re
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 from typing import List
+from urllib.parse import quote
+
+import httpx
+
 from config import settings
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class MergeRequestBranchInfo:
+    source_branch: str
+    target_branch: str
 
 
 class GitService:
@@ -131,6 +142,52 @@ class GitService:
         except Exception as e:
             logger.error(f"Failed to ensure repository {repo_name}: {e}")
             raise
+
+    async def get_merge_request_branches(
+        self,
+        repo_name: str,
+        mr_iid: str,
+        project_id: str | None = None,
+    ) -> MergeRequestBranchInfo:
+        project_ref = (project_id or repo_name).strip()
+        if not project_ref:
+            raise RuntimeError("project_id or repo_name is required to resolve merge request branches")
+
+        encoded_project = quote(project_ref, safe="")
+        api_base = self.gitlab_url.rstrip("/")
+        url = f"{api_base}/api/v4/projects/{encoded_project}/merge_requests/{mr_iid}"
+
+        headers = {"PRIVATE-TOKEN": self.gitlab_token}
+
+        logger.info("Resolving MR branches from GitLab API: project=%s mr_iid=%s", project_ref, mr_iid)
+
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await client.get(url, headers=headers)
+
+        if response.status_code != 200:
+            raise RuntimeError(
+                f"Failed to fetch MR metadata from GitLab API ({response.status_code}): {response.text}"
+            )
+
+        payload = response.json()
+        source_branch = payload.get("source_branch")
+        target_branch = payload.get("target_branch")
+
+        if not source_branch or not target_branch:
+            raise RuntimeError("GitLab MR metadata did not include source_branch/target_branch")
+
+        logger.info(
+            "Resolved MR branches: source=%s target=%s for %s!%s",
+            source_branch,
+            target_branch,
+            repo_name,
+            mr_iid,
+        )
+
+        return MergeRequestBranchInfo(
+            source_branch=source_branch,
+            target_branch=target_branch,
+        )
 
     async def get_file_tree(self, local_path: str, max_files: int = 200) -> str:
         """
@@ -297,6 +354,13 @@ class GitService:
                 diff_output = diff_output[:max_diff_size] + "\n\n[DIFF TRUNCATED - REACHED SIZE LIMIT]"
                 logger.warning(f"MR diff truncated to {max_diff_size} characters")
             
+            logger.info(
+                "Collected MR diff for %s against %s (%s characters)",
+                branch,
+                base_branch,
+                len(diff_output),
+            )
+
             return diff_output
             
         except Exception as e:
