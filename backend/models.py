@@ -1,6 +1,6 @@
 import enum
 from datetime import datetime
-from sqlalchemy import String, Text, Enum, DateTime, func
+from sqlalchemy import String, Text, Enum, DateTime, ForeignKey, func
 from sqlalchemy.orm import Mapped, mapped_column
 from database import Base
 
@@ -43,3 +43,16 @@ class AnalysisRun(Base):
     # Timestamps
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class AnalysisFinding(Base):
+    __tablename__ = "analysis_findings"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    run_id: Mapped[int] = mapped_column(ForeignKey("analysis_runs.id"), index=True)
+    fingerprint: Mapped[str] = mapped_column(String(64), index=True)
+    title: Mapped[str] = mapped_column(String(500))
+    severity: Mapped[str] = mapped_column(String(50), default="unknown")
+    summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    is_repeat: Mapped[bool] = mapped_column(default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())

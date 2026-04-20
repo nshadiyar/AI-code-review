@@ -28,25 +28,36 @@ class ClaudeService:
         repo_name: str,
         branch: str,
         prompt_version: str,
+        previous_report_context: str | None = None,
     ) -> str:
-        return "\n\n".join(
-            [
-                get_system_prompt("architecture", prompt_version),
-                (
-                    "Repository under analysis will be available as a full local checkout. "
-                    "Traverse the codebase yourself and inspect the files you need."
-                ),
-                f"Repository: {repo_name}",
-                f"Branch: {branch}",
-                (
-                    "Important constraints:\n"
-                    "- Do not modify files.\n"
-                    "- Do not create commits.\n"
-                    "- Analyze the actual repository contents, not a truncated pasted context.\n"
-                    "- Save the final answer as Markdown only."
-                ),
-            ]
-        )
+        prompt_sections = [
+            get_system_prompt("architecture", prompt_version),
+            (
+                "Repository under analysis will be available as a full local checkout. "
+                "Traverse the codebase yourself and inspect the files you need."
+            ),
+            f"Repository: {repo_name}",
+            f"Branch: {branch}",
+            (
+                "Important constraints:\n"
+                "- Do not modify files.\n"
+                "- Do not create commits.\n"
+                "- Analyze the actual repository contents, not a truncated pasted context.\n"
+                "- Save the final answer as Markdown only."
+            ),
+            (
+                "Reporting rules:\n"
+                "- Treat any provided previous analysis as already-known history.\n"
+                "- Do not repeat the same findings from previous runs.\n"
+                "- Report only new findings, materially changed findings, or findings whose severity/status changed.\n"
+                "- If there are no new or changed findings, say that explicitly and keep the answer brief."
+            ),
+        ]
+
+        if previous_report_context:
+            prompt_sections.append(previous_report_context)
+
+        return "\n\n".join(prompt_sections)
 
     def _build_architecture_runner_command(
         self,
@@ -131,6 +142,7 @@ class ClaudeService:
         branch: str,
         model: str = "claude-sonnet-4-5",
         prompt_version: str = "v1",
+        previous_report_context: str | None = None,
     ) -> str:
         runtime_dir = settings.resolved_analysis_runtime_path / "architecture" / f"run-{run_id}"
         runtime_dir.mkdir(parents=True, exist_ok=True)
@@ -143,6 +155,7 @@ class ClaudeService:
                 repo_name=repo_name,
                 branch=branch,
                 prompt_version=prompt_version,
+                previous_report_context=previous_report_context,
             ),
             encoding="utf-8",
         )
@@ -202,6 +215,7 @@ class ClaudeService:
         context: str,
         model: str = "claude-sonnet-4-5",
         prompt_version: str = "v1",
+        previous_report_context: str | None = None,
     ) -> str:
         """
         Analyze the given context using Claude API.
@@ -221,15 +235,39 @@ class ClaudeService:
                     "Anthropic API key is not configured for API-based analysis"
                 )
 
+            combined_context = context
+            if previous_report_context:
+                combined_context = "\n\n".join(
+                    [
+                        context,
+                        previous_report_context,
+                        (
+                            "## Reporting Rules\n"
+                            "Do not repeat the same findings from the previous analysis baseline.\n"
+                            "Return only new findings, materially changed findings, or changed severity/status."
+                        ),
+                    ]
+                )
+
             max_context_size = 100_000
-            if len(context) > max_context_size:
-                context = (
-                    context[:max_context_size]
+            if len(combined_context) > max_context_size:
+                combined_context = (
+                    combined_context[:max_context_size]
                     + "\n\n[CONTEXT TRUNCATED - REACHED SIZE LIMIT]"
                 )
                 logger.warning("Context truncated to %s characters", max_context_size)
 
             system_prompt = get_system_prompt(mode, prompt_version)
+            if previous_report_context:
+                system_prompt = "\n\n".join(
+                    [
+                        system_prompt,
+                        (
+                            "Use any previous analysis baseline as already-known findings history. "
+                            "Do not repeat unchanged remarks."
+                        ),
+                    ]
+                )
 
             logger.info("Starting Claude API analysis with model %s, mode %s", model, mode)
 
@@ -240,7 +278,7 @@ class ClaudeService:
                 messages=[
                     {
                         "role": "user",
-                        "content": context,
+                        "content": combined_context,
                     }
                 ],
             )

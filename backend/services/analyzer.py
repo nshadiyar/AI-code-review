@@ -1,8 +1,10 @@
 import logging
+import hashlib
+import re
 from datetime import datetime
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
-from models import AnalysisRun, RunStatus
+from sqlalchemy import desc, select
+from models import AnalysisFinding, AnalysisRun, RunStatus
 from services.git_service import GitService
 from services.claude_service import ClaudeService
 
@@ -10,6 +12,32 @@ logger = logging.getLogger(__name__)
 
 
 class Analyzer:
+    PREVIOUS_REPORT_LIMIT = 20_000
+    KNOWN_FINDINGS_LIMIT = 50
+
+    SKIP_FINDING_TITLES = {
+        "summary",
+        "детальный анализ",
+        "подробный анализ",
+        "results",
+        "результаты анализа",
+        "required actions",
+        "требуемые действия",
+        "problems with provided data",
+        "проблемы с предоставленными данными",
+        "git diff",
+        "merge request analysis",
+        "code review",
+        "архитектурный анализ проекта",
+    }
+
+    SEVERITY_PATTERNS = [
+        ("critical", ("critical", "критич", "blocker", "fatal")),
+        ("high", ("high", "major", "важно", "серьез", "serious")),
+        ("medium", ("medium", "warning", "warn", "умерен", "средн")),
+        ("low", ("low", "minor", "nit", "small", "низк")),
+    ]
+
     def __init__(self):
         self.git_service = GitService()
         self.claude_service = ClaudeService()
@@ -27,6 +55,7 @@ class Analyzer:
         """
         analysis_run = None
         mr_branch_info = None
+        previous_report_context = None
         
         try:
             # Load analysis run from database
@@ -55,6 +84,8 @@ class Analyzer:
             if analysis_run.local_path != resolved_local_path:
                 analysis_run.local_path = resolved_local_path
             await db.commit()
+
+            previous_report_context = await self._get_previous_report_context(analysis_run, db)
             
             if analysis_run.mode.value == "architecture":
                 llm_response = await self.claude_service.analyze_repository_architecture(
@@ -64,6 +95,7 @@ class Analyzer:
                     branch=analysis_run.branch,
                     model=analysis_run.model,
                     prompt_version=analysis_run.prompt_version,
+                    previous_report_context=previous_report_context,
                 )
             else:
                 # MR review still relies on the API flow and local git checkout.
@@ -84,8 +116,15 @@ class Analyzer:
                     mode=analysis_run.mode.value,
                     context=context,
                     model=analysis_run.model,
-                    prompt_version=analysis_run.prompt_version
+                    prompt_version=analysis_run.prompt_version,
+                    previous_report_context=previous_report_context,
                 )
+
+            llm_response = await self._store_findings_and_filter_response(
+                analysis_run=analysis_run,
+                db=db,
+                llm_response=llm_response,
+            )
             
             # Save successful results
             analysis_run.llm_response = llm_response
@@ -133,6 +172,357 @@ class Analyzer:
             branch=analysis_run.branch,
             mode="mr-review",
         )
+
+    async def _get_previous_report_context(
+        self,
+        analysis_run: AnalysisRun,
+        db: AsyncSession,
+    ) -> str | None:
+        known_findings_context = await self._get_known_findings_context(analysis_run, db)
+        if known_findings_context:
+            return known_findings_context
+
+        previous_run = await self._get_previous_successful_run(analysis_run, db)
+        if not previous_run or not previous_run.llm_response:
+            return None
+
+        previous_report = previous_run.llm_response.strip()
+        if not previous_report:
+            return None
+
+        if len(previous_report) > self.PREVIOUS_REPORT_LIMIT:
+            previous_report = (
+                previous_report[: self.PREVIOUS_REPORT_LIMIT]
+                + "\n\n[PREVIOUS REPORT TRUNCATED]"
+            )
+
+        logger.info(
+            "Using previous run %s as baseline for run %s",
+            previous_run.id,
+            analysis_run.id,
+        )
+
+        finished_at = (
+            previous_run.finished_at.isoformat()
+            if previous_run.finished_at
+            else "unknown"
+        )
+
+        return "\n".join(
+            [
+                "## Previous Successful Analysis Baseline",
+                f"Previous run ID: {previous_run.id}",
+                f"Completed at: {finished_at}",
+                "Use the report below as already-known findings history.",
+                "Do not repeat the same remarks unless their severity, scope, or evidence changed.",
+                "",
+                previous_report,
+            ]
+        )
+
+    async def _get_previous_successful_run(
+        self,
+        analysis_run: AnalysisRun,
+        db: AsyncSession,
+    ) -> AnalysisRun | None:
+        stmt = select(AnalysisRun).where(
+            AnalysisRun.id != analysis_run.id,
+            AnalysisRun.status == RunStatus.done,
+            AnalysisRun.mode == analysis_run.mode,
+            AnalysisRun.repo_name == analysis_run.repo_name,
+        )
+
+        if analysis_run.mode.value == "architecture":
+            stmt = stmt.where(AnalysisRun.branch == analysis_run.branch)
+        elif analysis_run.mr_iid:
+            stmt = stmt.where(AnalysisRun.mr_iid == analysis_run.mr_iid)
+        else:
+            stmt = stmt.where(AnalysisRun.branch == analysis_run.branch)
+
+        stmt = stmt.order_by(desc(AnalysisRun.created_at)).limit(1)
+        result = await db.execute(stmt)
+        return result.scalar_one_or_none()
+
+    async def _get_known_findings_context(
+        self,
+        analysis_run: AnalysisRun,
+        db: AsyncSession,
+    ) -> str | None:
+        stmt = (
+            select(AnalysisFinding, AnalysisRun)
+            .join(AnalysisRun, AnalysisFinding.run_id == AnalysisRun.id)
+            .where(
+                AnalysisRun.id != analysis_run.id,
+                AnalysisRun.status == RunStatus.done,
+                AnalysisRun.mode == analysis_run.mode,
+                AnalysisRun.repo_name == analysis_run.repo_name,
+            )
+            .order_by(desc(AnalysisRun.created_at), desc(AnalysisFinding.id))
+        )
+
+        if analysis_run.mode.value == "architecture":
+            stmt = stmt.where(AnalysisRun.branch == analysis_run.branch)
+        elif analysis_run.mr_iid:
+            stmt = stmt.where(AnalysisRun.mr_iid == analysis_run.mr_iid)
+        else:
+            stmt = stmt.where(AnalysisRun.branch == analysis_run.branch)
+
+        result = await db.execute(stmt)
+        rows = result.all()
+
+        seen_fingerprints: set[str] = set()
+        findings: list[str] = []
+
+        for finding, run in rows:
+            if finding.fingerprint in seen_fingerprints:
+                continue
+            seen_fingerprints.add(finding.fingerprint)
+
+            summary = (finding.summary or "").strip()
+            if len(summary) > 240:
+                summary = summary[:240].rstrip() + "..."
+
+            findings.append(
+                "\n".join(
+                    [
+                        f"- [{finding.severity.upper()}] {finding.title}",
+                        f"  First seen in run {run.id}",
+                        f"  Summary: {summary or 'No summary'}",
+                    ]
+                )
+            )
+
+            if len(findings) >= self.KNOWN_FINDINGS_LIMIT:
+                break
+
+        if not findings:
+            return None
+
+        logger.info(
+            "Using %s known findings as baseline for run %s",
+            len(findings),
+            analysis_run.id,
+        )
+
+        return "\n".join(
+            [
+                "## Known Findings History",
+                "The findings below were already reported in previous successful analyses for the same scope.",
+                "Do not repeat them unless their severity, scope, or evidence changed.",
+                "",
+                *findings,
+            ]
+        )
+
+    async def _store_findings_and_filter_response(
+        self,
+        analysis_run: AnalysisRun,
+        db: AsyncSession,
+        llm_response: str,
+    ) -> str:
+        findings = self._extract_findings(llm_response)
+        if not findings:
+            logger.info("No structured findings extracted for run %s", analysis_run.id)
+            return llm_response
+
+        known_fingerprints = await self._get_known_fingerprints(analysis_run, db)
+        repeat_count = 0
+        new_findings = []
+
+        for finding in findings:
+            is_repeat = finding["fingerprint"] in known_fingerprints
+            if is_repeat:
+                repeat_count += 1
+            else:
+                new_findings.append(finding)
+
+            db.add(
+                AnalysisFinding(
+                    run_id=analysis_run.id,
+                    fingerprint=finding["fingerprint"],
+                    title=finding["title"],
+                    severity=finding["severity"],
+                    summary=finding["summary"],
+                    is_repeat=is_repeat,
+                )
+            )
+
+        await db.flush()
+
+        logger.info(
+            "Run %s extracted %s findings (%s new, %s repeated)",
+            analysis_run.id,
+            len(findings),
+            len(new_findings),
+            repeat_count,
+        )
+
+        if not new_findings:
+            return "\n".join(
+                [
+                    "# Incremental Analysis",
+                    "",
+                    "No new findings compared with previous analyses for this scope.",
+                    f"Suppressed repeated findings: {repeat_count}",
+                ]
+            )
+
+        filtered_report = self._render_incremental_findings(new_findings, repeat_count)
+        return filtered_report
+
+    async def _get_known_fingerprints(
+        self,
+        analysis_run: AnalysisRun,
+        db: AsyncSession,
+    ) -> set[str]:
+        stmt = (
+            select(AnalysisFinding.fingerprint)
+            .join(AnalysisRun, AnalysisFinding.run_id == AnalysisRun.id)
+            .where(
+                AnalysisRun.id != analysis_run.id,
+                AnalysisRun.status == RunStatus.done,
+                AnalysisRun.mode == analysis_run.mode,
+                AnalysisRun.repo_name == analysis_run.repo_name,
+            )
+        )
+
+        if analysis_run.mode.value == "architecture":
+            stmt = stmt.where(AnalysisRun.branch == analysis_run.branch)
+        elif analysis_run.mr_iid:
+            stmt = stmt.where(AnalysisRun.mr_iid == analysis_run.mr_iid)
+        else:
+            stmt = stmt.where(AnalysisRun.branch == analysis_run.branch)
+
+        result = await db.execute(stmt)
+        return {fingerprint for fingerprint in result.scalars().all() if fingerprint}
+
+    def _extract_findings(self, llm_response: str) -> list[dict[str, str]]:
+        lines = llm_response.splitlines()
+        findings: list[dict[str, str]] = []
+        current_title = None
+        current_severity = "unknown"
+        current_summary_lines: list[str] = []
+
+        def flush_current() -> None:
+            nonlocal current_title, current_severity, current_summary_lines
+            if not current_title:
+                return
+
+            summary = self._normalize_whitespace(" ".join(current_summary_lines))
+            fingerprint = self._build_fingerprint(current_title, summary)
+            findings.append(
+                {
+                    "fingerprint": fingerprint,
+                    "title": current_title,
+                    "severity": current_severity,
+                    "summary": summary,
+                }
+            )
+            current_title = None
+            current_severity = "unknown"
+            current_summary_lines = []
+
+        for raw_line in lines:
+            line = raw_line.strip()
+            if not line or line.startswith("```"):
+                continue
+
+            title_candidate = self._extract_title_candidate(line)
+            if title_candidate:
+                flush_current()
+                current_title = title_candidate
+                current_severity = self._detect_severity(line)
+                continue
+
+            if current_title:
+                if self._looks_like_new_structural_block(line):
+                    flush_current()
+                    next_title = self._extract_title_candidate(line)
+                    if next_title:
+                        current_title = next_title
+                        current_severity = self._detect_severity(line)
+                    continue
+
+                if len(current_summary_lines) < 4:
+                    current_summary_lines.append(line)
+
+        flush_current()
+        return findings
+
+    def _extract_title_candidate(self, line: str) -> str | None:
+        text = re.sub(r"^#{1,6}\s*", "", line)
+        text = re.sub(r"^[-*+]\s+", "", text)
+        text = re.sub(r"^\d+\.\s+", "", text)
+        text = text.replace("**", "").replace("__", "").strip(" :-\t")
+        text = re.sub(r"^[^\wА-Яа-я]+", "", text)
+        text = self._normalize_whitespace(text)
+        lowered = text.lower()
+
+        if not text or len(text) < 8:
+            return None
+        if lowered in self.SKIP_FINDING_TITLES:
+            return None
+        if "no new findings" in lowered or "нет новых замечаний" in lowered:
+            return None
+        if not self._detect_severity(text) and not any(ch == ":" for ch in line) and not line.startswith("#"):
+            return None
+
+        return text[:500]
+
+    def _looks_like_new_structural_block(self, line: str) -> bool:
+        return bool(
+            re.match(r"^(#{1,6}\s|[-*+]\s|\d+\.\s)", line)
+            or self._detect_severity(line)
+        )
+
+    def _detect_severity(self, text: str) -> str:
+        lowered = text.lower()
+        for severity, patterns in self.SEVERITY_PATTERNS:
+            if any(pattern in lowered for pattern in patterns):
+                return severity
+        return "unknown"
+
+    def _build_fingerprint(self, title: str, summary: str) -> str:
+        normalized_title = self._normalize_for_fingerprint(title)
+        summary_hint = self._normalize_for_fingerprint(summary)[:160]
+        payload = f"{normalized_title}|{summary_hint}"
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def _normalize_for_fingerprint(self, text: str) -> str:
+        text = self._normalize_whitespace(text).lower()
+        text = re.sub(r"run\s+\d+", "run", text)
+        text = re.sub(r"\b\d+\b", "", text)
+        text = re.sub(r"[^\wа-я]+", " ", text, flags=re.IGNORECASE)
+        return self._normalize_whitespace(text)
+
+    def _normalize_whitespace(self, text: str) -> str:
+        return re.sub(r"\s+", " ", text or "").strip()
+
+    def _render_incremental_findings(
+        self,
+        findings: list[dict[str, str]],
+        repeat_count: int,
+    ) -> str:
+        lines = [
+            "# Incremental Analysis",
+            "",
+            f"New findings: {len(findings)}",
+            f"Suppressed repeated findings: {repeat_count}",
+            "",
+            "## New or Changed Findings",
+        ]
+
+        for finding in findings:
+            severity = finding["severity"].upper()
+            lines.extend(
+                [
+                    f"### [{severity}] {finding['title']}",
+                    finding["summary"] or "No summary provided.",
+                    "",
+                ]
+            )
+
+        return "\n".join(lines).strip()
 
     async def _collect_context(self, analysis_run: AnalysisRun, mr_branch_info=None) -> str:
         """
