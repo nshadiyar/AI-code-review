@@ -13,6 +13,18 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+FINDINGS_TABLE_PATCHES = [
+    "ALTER TABLE analysis_findings ADD COLUMN IF NOT EXISTS stable_key VARCHAR(255)",
+    "ALTER TABLE analysis_findings ADD COLUMN IF NOT EXISTS code_line_key VARCHAR(500)",
+    "ALTER TABLE analysis_findings ADD COLUMN IF NOT EXISTS issue_type VARCHAR(100)",
+    "ALTER TABLE analysis_findings ADD COLUMN IF NOT EXISTS category VARCHAR(100)",
+    "ALTER TABLE analysis_findings ADD COLUMN IF NOT EXISTS file_path VARCHAR(500)",
+    "ALTER TABLE analysis_findings ADD COLUMN IF NOT EXISTS line_start INTEGER",
+    "ALTER TABLE analysis_findings ADD COLUMN IF NOT EXISTS line_end INTEGER",
+    "ALTER TABLE analysis_findings ADD COLUMN IF NOT EXISTS status VARCHAR(50)",
+]
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifespan manager."""
@@ -22,7 +34,9 @@ async def lifespan(app: FastAPI):
     # Create database tables
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
-    
+        for statement in FINDINGS_TABLE_PATCHES:
+            await conn.exec_driver_sql(statement)
+
     logger.info("Database tables created successfully")
     logger.info("Application startup complete")
     

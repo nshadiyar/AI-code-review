@@ -20,11 +20,14 @@ STRUCTURED_OUTPUT_INSTRUCTIONS = """Return the final answer in two parts:
   "findings": [
     {
       "stable_key": "short-stable-identifier",
+      "code_line_key": "path/to/file.ext:123",
       "title": "Short finding title",
       "severity": "critical|high|medium|low",
+      "issue_type": "sql_injection|n_plus_one|xss|csrf|auth|validation|null_handling|race_condition|logic_bug|performance|memory|api_contract|style|architecture|maintainability|testing|other",
       "category": "security|bug|performance|style|architecture|maintainability|testing|other",
-      "file": "path/to/file.ext or empty string",
-      "line": 123,
+      "file": "path/to/file.ext",
+      "line_start": 123,
+      "line_end": 126,
       "status": "new|changed|unchanged",
       "summary": "Short explanation of the issue and why it matters"
     }
@@ -37,6 +40,10 @@ Rules for the JSON block:
 - Include only actionable findings, not summaries or praise.
 - Use the same stable_key for the same issue across reruns.
 - Prefer stable_key based on file + issue type + specific invariant, not on wording.
+- code_line_key is required when a concrete file location exists and should look like "path/to/file.ext:line" or "path/to/file.ext:start-end".
+- file is required for file-specific findings.
+- issue_type is required and must use a stable canonical problem type such as sql_injection, n_plus_one, xss, validation, logic_bug, race_condition, architecture, maintainability.
+- severity must be one of critical, high, medium, low.
 - If there are no findings, return {"findings": []}.
 - Keep the Markdown report free of the raw JSON except for the required tagged block at the end."""
 

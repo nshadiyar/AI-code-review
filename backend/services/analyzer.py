@@ -2,6 +2,7 @@ import logging
 import hashlib
 import json
 import re
+from difflib import SequenceMatcher
 from datetime import datetime
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import desc, select
@@ -15,6 +16,7 @@ logger = logging.getLogger(__name__)
 class Analyzer:
     PREVIOUS_REPORT_LIMIT = 20_000
     KNOWN_FINDINGS_LIMIT = 50
+    KNOWN_FINDINGS_MATCH_LIMIT = 300
     STRUCTURED_BLOCK_PATTERN = re.compile(
         r"<analysis_findings_json>\s*(\{.*?\})\s*</analysis_findings_json>",
         re.DOTALL,
@@ -291,6 +293,8 @@ class Analyzer:
                 "\n".join(
                     [
                         f"- [{finding.severity.upper()}] {finding.title}",
+                        f"  Issue type: {finding.issue_type or 'unknown'}",
+                        f"  Code line key: {finding.code_line_key or 'n/a'}",
                         f"  First seen in run {run.id}",
                         f"  Summary: {summary or 'No summary'}",
                     ]
@@ -332,12 +336,13 @@ class Analyzer:
             logger.info("No structured findings extracted for run %s", analysis_run.id)
             return display_report
 
-        known_fingerprints = await self._get_known_fingerprints(analysis_run, db)
+        known_findings = await self._get_known_findings(analysis_run, db)
         repeat_count = 0
         new_findings = []
 
         for finding in findings:
-            is_repeat = finding["fingerprint"] in known_fingerprints
+            matched_finding = self._find_matching_known_finding(finding, known_findings)
+            is_repeat = matched_finding is not None
             if is_repeat:
                 repeat_count += 1
             else:
@@ -347,6 +352,14 @@ class Analyzer:
                 AnalysisFinding(
                     run_id=analysis_run.id,
                     fingerprint=finding["fingerprint"],
+                    stable_key=finding.get("stable_key"),
+                    code_line_key=finding.get("code_line_key"),
+                    issue_type=finding.get("issue_type"),
+                    category=finding.get("category"),
+                    file_path=finding.get("file"),
+                    line_start=self._to_int_or_none(finding.get("line_start") or finding.get("line")),
+                    line_end=self._to_int_or_none(finding.get("line_end")),
+                    status=finding.get("status"),
                     title=finding["title"],
                     severity=finding["severity"],
                     summary=finding["summary"],
@@ -381,13 +394,13 @@ class Analyzer:
         )
         return filtered_report
 
-    async def _get_known_fingerprints(
+    async def _get_known_findings(
         self,
         analysis_run: AnalysisRun,
         db: AsyncSession,
-    ) -> set[str]:
+    ) -> list[AnalysisFinding]:
         stmt = (
-            select(AnalysisFinding.fingerprint)
+            select(AnalysisFinding)
             .join(AnalysisRun, AnalysisFinding.run_id == AnalysisRun.id)
             .where(
                 AnalysisRun.id != analysis_run.id,
@@ -395,6 +408,7 @@ class Analyzer:
                 AnalysisRun.mode == analysis_run.mode,
                 AnalysisRun.repo_name == analysis_run.repo_name,
             )
+            .order_by(desc(AnalysisRun.created_at), desc(AnalysisFinding.id))
         )
 
         if analysis_run.mode.value == "architecture":
@@ -405,7 +419,7 @@ class Analyzer:
             stmt = stmt.where(AnalysisRun.branch == analysis_run.branch)
 
         result = await db.execute(stmt)
-        return {fingerprint for fingerprint in result.scalars().all() if fingerprint}
+        return list(result.scalars().all())[: self.KNOWN_FINDINGS_MATCH_LIMIT]
 
     def _extract_findings(self, llm_response: str) -> list[dict[str, str]]:
         lines = llm_response.splitlines()
@@ -497,24 +511,29 @@ class Analyzer:
         summary = self._normalize_whitespace(str(item.get("summary", "")))
         severity = self._normalize_severity(str(item.get("severity", "unknown")))
         category = self._normalize_whitespace(str(item.get("category", "other"))).lower() or "other"
+        issue_type = self._normalize_issue_type(str(item.get("issue_type", "other")))
         file_path = self._normalize_whitespace(str(item.get("file", "")))
         stable_key = self._normalize_whitespace(str(item.get("stable_key", "")))
-        line_value = item.get("line")
-        line_text = ""
-        if isinstance(line_value, int):
-            line_text = str(line_value)
-        elif isinstance(line_value, str) and line_value.strip().isdigit():
-            line_text = line_value.strip()
+        line_start = self._parse_line_value(item.get("line_start", item.get("line")))
+        line_end = self._parse_line_value(item.get("line_end"))
+        code_line_key = self._normalize_whitespace(str(item.get("code_line_key", "")))
+        if not code_line_key and file_path and line_start is not None:
+            code_line_key = (
+                f"{file_path}:{line_start}"
+                if line_end in (None, line_start)
+                else f"{file_path}:{line_start}-{line_end}"
+            )
 
         if not title:
             return None
 
         fingerprint = self._build_structured_fingerprint(
             stable_key=stable_key,
+            code_line_key=code_line_key,
             title=title,
-            category=category,
+            issue_type=issue_type,
             file_path=file_path,
-            line_text=line_text,
+            line_start=line_start,
             summary=summary,
         )
 
@@ -522,8 +541,14 @@ class Analyzer:
         metadata_parts = []
         if file_path:
             metadata_parts.append(f"file={file_path}")
-        if line_text:
-            metadata_parts.append(f"line={line_text}")
+        if line_start is not None:
+            metadata_parts.append(f"line_start={line_start}")
+        if line_end is not None:
+            metadata_parts.append(f"line_end={line_end}")
+        if code_line_key:
+            metadata_parts.append(f"code_line_key={code_line_key}")
+        if issue_type:
+            metadata_parts.append(f"issue_type={issue_type}")
         if category:
             metadata_parts.append(f"category={category}")
         status = self._normalize_whitespace(str(item.get("status", ""))).lower()
@@ -545,9 +570,13 @@ class Analyzer:
             "summary": stored_summary,
             "raw_summary": summary,
             "file": file_path,
-            "line": line_text,
+            "line_start": str(line_start) if line_start is not None else "",
+            "line_end": str(line_end) if line_end is not None else "",
+            "code_line_key": code_line_key,
+            "issue_type": issue_type,
             "category": category,
             "status": status,
+            "stable_key": stable_key,
         }
 
     def _extract_title_candidate(self, line: str) -> str | None:
@@ -592,21 +621,29 @@ class Analyzer:
     def _build_structured_fingerprint(
         self,
         stable_key: str,
+        code_line_key: str,
         title: str,
-        category: str,
+        issue_type: str,
         file_path: str,
-        line_text: str,
+        line_start: int | None,
         summary: str,
     ) -> str:
         if stable_key:
             payload = self._normalize_for_fingerprint(stable_key)
+        elif code_line_key and issue_type:
+            payload = "|".join(
+                [
+                    self._normalize_for_fingerprint(code_line_key),
+                    self._normalize_for_fingerprint(issue_type),
+                ]
+            )
         else:
             payload = "|".join(
                 [
                     self._normalize_for_fingerprint(file_path),
-                    self._normalize_for_fingerprint(category),
+                    self._normalize_for_fingerprint(issue_type),
                     self._normalize_for_fingerprint(title),
-                    line_text,
+                    str(line_start or ""),
                 ]
             )
             if not payload.strip("|"):
@@ -623,6 +660,22 @@ class Analyzer:
         if normalized in {"critical", "high", "medium", "low"}:
             return normalized
         return self._detect_severity(normalized)
+
+    def _normalize_issue_type(self, issue_type: str) -> str:
+        normalized = self._normalize_whitespace(issue_type).lower().replace(" ", "_").replace("-", "_")
+        return normalized or "other"
+
+    def _parse_line_value(self, value: object) -> int | None:
+        if isinstance(value, int):
+            return value
+        if isinstance(value, str):
+            stripped = value.strip()
+            if stripped.isdigit():
+                return int(stripped)
+        return None
+
+    def _to_int_or_none(self, value: object) -> int | None:
+        return self._parse_line_value(value)
 
     def _normalize_for_fingerprint(self, text: str) -> str:
         text = self._normalize_whitespace(text).lower()
@@ -652,13 +705,19 @@ class Analyzer:
         for finding in findings:
             severity = finding["severity"].upper()
             metadata = []
+            if finding.get("issue_type"):
+                metadata.append(f"Issue type: {finding['issue_type']}")
             if finding.get("category"):
                 metadata.append(f"Category: {finding['category']}")
             if finding.get("file"):
                 location = finding["file"]
-                if finding.get("line"):
-                    location = f"{location}:{finding['line']}"
+                if finding.get("line_start"):
+                    location = f"{location}:{finding['line_start']}"
+                    if finding.get("line_end") and finding.get("line_end") != finding.get("line_start"):
+                        location = f"{location}-{finding['line_end']}"
                 metadata.append(f"Location: `{location}`")
+            if finding.get("code_line_key"):
+                metadata.append(f"Code line key: `{finding['code_line_key']}`")
             if finding.get("status"):
                 metadata.append(f"Status: {finding['status']}")
             lines.extend(
@@ -694,6 +753,90 @@ class Analyzer:
 
         summary = "\n".join(lines).strip()
         return summary or None
+
+    def _find_matching_known_finding(
+        self,
+        finding: dict[str, str],
+        known_findings: list[AnalysisFinding],
+    ) -> AnalysisFinding | None:
+        best_match = None
+        best_score = 0.0
+
+        for known in known_findings:
+            score = self._calculate_finding_similarity(finding, known)
+            if score > best_score:
+                best_score = score
+                best_match = known
+
+        return best_match if best_score >= 0.82 else None
+
+    def _calculate_finding_similarity(
+        self,
+        current: dict[str, str],
+        known: AnalysisFinding,
+    ) -> float:
+        current_fingerprint = current.get("fingerprint", "")
+        if current_fingerprint and known.fingerprint and current_fingerprint == known.fingerprint:
+            return 1.0
+
+        current_code_line_key = current.get("code_line_key", "")
+        known_code_line_key = known.code_line_key or ""
+        current_issue_type = current.get("issue_type", "")
+        known_issue_type = known.issue_type or ""
+        current_file = current.get("file", "")
+        known_file = known.file_path or ""
+        current_title = current.get("title", "")
+        known_title = known.title or ""
+        current_summary = current.get("raw_summary") or current.get("summary", "")
+        known_summary = known.summary or ""
+
+        score = 0.0
+
+        if current_code_line_key and known_code_line_key and current_code_line_key == known_code_line_key:
+            score += 0.45
+        elif current_file and known_file and current_file == known_file:
+            score += 0.20
+
+        if current_issue_type and known_issue_type and current_issue_type == known_issue_type:
+            score += 0.25
+        elif current.get("category") and known.category and current["category"] == known.category:
+            score += 0.10
+
+        score += 0.20 * self._text_similarity(current_title, known_title)
+        score += 0.10 * self._text_similarity(current_summary, known_summary)
+        score += 0.10 * self._token_overlap(
+            f"{current_title} {current_summary}",
+            f"{known_title} {known_summary}",
+        )
+
+        current_line = self._to_int_or_none(current.get("line_start"))
+        known_line = known.line_start
+        if current_line is not None and known_line is not None:
+            if abs(current_line - known_line) <= 2:
+                score += 0.10
+            elif abs(current_line - known_line) <= 5:
+                score += 0.05
+
+        if current.get("severity") and known.severity and current["severity"] == known.severity:
+            score += 0.05
+
+        return min(score, 1.0)
+
+    def _text_similarity(self, left: str, right: str) -> float:
+        normalized_left = self._normalize_for_fingerprint(left)
+        normalized_right = self._normalize_for_fingerprint(right)
+        if not normalized_left or not normalized_right:
+            return 0.0
+        return SequenceMatcher(None, normalized_left, normalized_right).ratio()
+
+    def _token_overlap(self, left: str, right: str) -> float:
+        left_tokens = set(self._normalize_for_fingerprint(left).split())
+        right_tokens = set(self._normalize_for_fingerprint(right).split())
+        if not left_tokens or not right_tokens:
+            return 0.0
+        intersection = len(left_tokens & right_tokens)
+        union = len(left_tokens | right_tokens)
+        return intersection / union if union else 0.0
 
     async def _collect_context(self, analysis_run: AnalysisRun, mr_branch_info=None) -> str:
         """
