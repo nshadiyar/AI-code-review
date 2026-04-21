@@ -1,5 +1,6 @@
 import logging
 import hashlib
+import json
 import re
 from datetime import datetime
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -14,6 +15,10 @@ logger = logging.getLogger(__name__)
 class Analyzer:
     PREVIOUS_REPORT_LIMIT = 20_000
     KNOWN_FINDINGS_LIMIT = 50
+    STRUCTURED_BLOCK_PATTERN = re.compile(
+        r"<analysis_findings_json>\s*(\{.*?\})\s*</analysis_findings_json>",
+        re.DOTALL,
+    )
 
     SKIP_FINDING_TITLES = {
         "summary",
@@ -320,10 +325,12 @@ class Analyzer:
         db: AsyncSession,
         llm_response: str,
     ) -> str:
-        findings = self._extract_findings(llm_response)
+        display_report, findings = self._extract_structured_findings(llm_response)
+        if not findings:
+            findings = self._extract_findings(display_report)
         if not findings:
             logger.info("No structured findings extracted for run %s", analysis_run.id)
-            return llm_response
+            return display_report
 
         known_fingerprints = await self._get_known_fingerprints(analysis_run, db)
         repeat_count = 0
@@ -367,7 +374,11 @@ class Analyzer:
                 ]
             )
 
-        filtered_report = self._render_incremental_findings(new_findings, repeat_count)
+        filtered_report = self._render_incremental_findings(
+            findings=new_findings,
+            repeat_count=repeat_count,
+            source_report=display_report,
+        )
         return filtered_report
 
     async def _get_known_fingerprints(
@@ -449,6 +460,96 @@ class Analyzer:
         flush_current()
         return findings
 
+    def _extract_structured_findings(
+        self,
+        llm_response: str,
+    ) -> tuple[str, list[dict[str, str]]]:
+        match = self.STRUCTURED_BLOCK_PATTERN.search(llm_response)
+        if not match:
+            return llm_response.strip(), []
+
+        payload_text = match.group(1).strip()
+        markdown_report = self.STRUCTURED_BLOCK_PATTERN.sub("", llm_response).strip()
+
+        try:
+            payload = json.loads(payload_text)
+        except json.JSONDecodeError as exc:
+            logger.warning("Failed to parse structured findings JSON: %s", exc)
+            return markdown_report, []
+
+        findings_payload = payload.get("findings", [])
+        if not isinstance(findings_payload, list):
+            return markdown_report, []
+
+        findings = []
+        for item in findings_payload:
+            normalized = self._normalize_structured_finding(item)
+            if normalized:
+                findings.append(normalized)
+
+        return markdown_report, findings
+
+    def _normalize_structured_finding(self, item: object) -> dict[str, str] | None:
+        if not isinstance(item, dict):
+            return None
+
+        title = self._normalize_whitespace(str(item.get("title", "")))
+        summary = self._normalize_whitespace(str(item.get("summary", "")))
+        severity = self._normalize_severity(str(item.get("severity", "unknown")))
+        category = self._normalize_whitespace(str(item.get("category", "other"))).lower() or "other"
+        file_path = self._normalize_whitespace(str(item.get("file", "")))
+        stable_key = self._normalize_whitespace(str(item.get("stable_key", "")))
+        line_value = item.get("line")
+        line_text = ""
+        if isinstance(line_value, int):
+            line_text = str(line_value)
+        elif isinstance(line_value, str) and line_value.strip().isdigit():
+            line_text = line_value.strip()
+
+        if not title:
+            return None
+
+        fingerprint = self._build_structured_fingerprint(
+            stable_key=stable_key,
+            title=title,
+            category=category,
+            file_path=file_path,
+            line_text=line_text,
+            summary=summary,
+        )
+
+        stored_summary = summary
+        metadata_parts = []
+        if file_path:
+            metadata_parts.append(f"file={file_path}")
+        if line_text:
+            metadata_parts.append(f"line={line_text}")
+        if category:
+            metadata_parts.append(f"category={category}")
+        status = self._normalize_whitespace(str(item.get("status", ""))).lower()
+        if status:
+            metadata_parts.append(f"status={status}")
+        if stable_key:
+            metadata_parts.append(f"stable_key={stable_key}")
+        if metadata_parts:
+            stored_summary = (
+                f"{summary}\n\n[metadata] {'; '.join(metadata_parts)}"
+                if summary
+                else f"[metadata] {'; '.join(metadata_parts)}"
+            )
+
+        return {
+            "fingerprint": fingerprint,
+            "title": title[:500],
+            "severity": severity,
+            "summary": stored_summary,
+            "raw_summary": summary,
+            "file": file_path,
+            "line": line_text,
+            "category": category,
+            "status": status,
+        }
+
     def _extract_title_candidate(self, line: str) -> str | None:
         text = re.sub(r"^#{1,6}\s*", "", line)
         text = re.sub(r"^[-*+]\s+", "", text)
@@ -488,6 +589,41 @@ class Analyzer:
         payload = f"{normalized_title}|{summary_hint}"
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
+    def _build_structured_fingerprint(
+        self,
+        stable_key: str,
+        title: str,
+        category: str,
+        file_path: str,
+        line_text: str,
+        summary: str,
+    ) -> str:
+        if stable_key:
+            payload = self._normalize_for_fingerprint(stable_key)
+        else:
+            payload = "|".join(
+                [
+                    self._normalize_for_fingerprint(file_path),
+                    self._normalize_for_fingerprint(category),
+                    self._normalize_for_fingerprint(title),
+                    line_text,
+                ]
+            )
+            if not payload.strip("|"):
+                payload = "|".join(
+                    [
+                        self._normalize_for_fingerprint(title),
+                        self._normalize_for_fingerprint(summary)[:80],
+                    ]
+                )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def _normalize_severity(self, severity: str) -> str:
+        normalized = self._normalize_whitespace(severity).lower()
+        if normalized in {"critical", "high", "medium", "low"}:
+            return normalized
+        return self._detect_severity(normalized)
+
     def _normalize_for_fingerprint(self, text: str) -> str:
         text = self._normalize_whitespace(text).lower()
         text = re.sub(r"run\s+\d+", "run", text)
@@ -502,6 +638,7 @@ class Analyzer:
         self,
         findings: list[dict[str, str]],
         repeat_count: int,
+        source_report: str,
     ) -> str:
         lines = [
             "# Incremental Analysis",
@@ -514,15 +651,49 @@ class Analyzer:
 
         for finding in findings:
             severity = finding["severity"].upper()
+            metadata = []
+            if finding.get("category"):
+                metadata.append(f"Category: {finding['category']}")
+            if finding.get("file"):
+                location = finding["file"]
+                if finding.get("line"):
+                    location = f"{location}:{finding['line']}"
+                metadata.append(f"Location: `{location}`")
+            if finding.get("status"):
+                metadata.append(f"Status: {finding['status']}")
             lines.extend(
                 [
                     f"### [{severity}] {finding['title']}",
-                    finding["summary"] or "No summary provided.",
+                    finding.get("raw_summary") or finding["summary"] or "No summary provided.",
+                    *(metadata if metadata else []),
                     "",
                 ]
             )
 
+        summary_section = self._extract_summary_section(source_report)
+        if summary_section:
+            lines.extend(["## Source Summary", summary_section])
+
         return "\n".join(lines).strip()
+
+    def _extract_summary_section(self, report: str) -> str | None:
+        lines = []
+        for raw_line in report.splitlines():
+            line = raw_line.strip()
+            if not line:
+                if lines:
+                    lines.append("")
+                continue
+            if line.startswith("## ") and lines:
+                break
+            if line.startswith("# "):
+                continue
+            lines.append(line)
+            if len("\n".join(lines)) > 1000:
+                break
+
+        summary = "\n".join(lines).strip()
+        return summary or None
 
     async def _collect_context(self, analysis_run: AnalysisRun, mr_branch_info=None) -> str:
         """

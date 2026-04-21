@@ -11,6 +11,35 @@ from prompts.v1 import get_system_prompt
 
 logger = logging.getLogger(__name__)
 
+STRUCTURED_OUTPUT_INSTRUCTIONS = """Return the final answer in two parts:
+
+1. A normal Markdown report for humans.
+2. Then append a machine-readable JSON block wrapped in exact tags:
+<analysis_findings_json>
+{
+  "findings": [
+    {
+      "stable_key": "short-stable-identifier",
+      "title": "Short finding title",
+      "severity": "critical|high|medium|low",
+      "category": "security|bug|performance|style|architecture|maintainability|testing|other",
+      "file": "path/to/file.ext or empty string",
+      "line": 123,
+      "status": "new|changed|unchanged",
+      "summary": "Short explanation of the issue and why it matters"
+    }
+  ]
+}
+</analysis_findings_json>
+
+Rules for the JSON block:
+- JSON must be valid.
+- Include only actionable findings, not summaries or praise.
+- Use the same stable_key for the same issue across reruns.
+- Prefer stable_key based on file + issue type + specific invariant, not on wording.
+- If there are no findings, return {"findings": []}.
+- Keep the Markdown report free of the raw JSON except for the required tagged block at the end."""
+
 
 class ClaudeService:
     def __init__(self):
@@ -43,7 +72,7 @@ class ClaudeService:
                 "- Do not modify files.\n"
                 "- Do not create commits.\n"
                 "- Analyze the actual repository contents, not a truncated pasted context.\n"
-                "- Save the final answer as Markdown only."
+                "- The final output must be Markdown with the required structured JSON block appended at the end."
             ),
             (
                 "Reporting rules:\n"
@@ -52,6 +81,7 @@ class ClaudeService:
                 "- Report only new findings, materially changed findings, or findings whose severity/status changed.\n"
                 "- If there are no new or changed findings, say that explicitly and keep the answer brief."
             ),
+            STRUCTURED_OUTPUT_INSTRUCTIONS,
         ]
 
         if previous_report_context:
@@ -258,16 +288,13 @@ class ClaudeService:
                 logger.warning("Context truncated to %s characters", max_context_size)
 
             system_prompt = get_system_prompt(mode, prompt_version)
+            system_prompt_parts = [system_prompt, STRUCTURED_OUTPUT_INSTRUCTIONS]
             if previous_report_context:
-                system_prompt = "\n\n".join(
-                    [
-                        system_prompt,
-                        (
-                            "Use any previous analysis baseline as already-known findings history. "
-                            "Do not repeat unchanged remarks."
-                        ),
-                    ]
+                system_prompt_parts.append(
+                    "Use any previous analysis baseline as already-known findings history. "
+                    "Do not repeat unchanged remarks."
                 )
+            system_prompt = "\n\n".join(system_prompt_parts)
 
             logger.info("Starting Claude API analysis with model %s, mode %s", model, mode)
 
